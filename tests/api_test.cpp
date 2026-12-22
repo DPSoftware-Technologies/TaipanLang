@@ -4,6 +4,7 @@
 // Build: g++ -std=c++17 -I../include ../src/*.cpp api_test.cpp -o api_test
 #include "taipan.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -494,6 +495,247 @@ static void testFileReader() {
     taipan_destroy(s);
 }
 
+// ---------------------------------------------------------------------------
+// Limits: every script below tries to hang or exhaust the host.
+// ---------------------------------------------------------------------------
+static TaipanStop runLimited(const std::string& source, const TaipanLimits& limits, bool* ok = nullptr) {
+    TaipanState* s = taipan_create();
+    taipan_set_warnings(s, false);
+    taipan_set_error_handler(s, [](const std::string&) {});
+    taipan_set_print_handler(s, [](const std::string&) {});
+    taipan_set_limits(s, limits);
+    bool loaded = taipan_load_string(s, source.c_str(), "limited");
+    if (!loaded) std::printf("does not compile: %s\n%s\n", source.substr(0, 200).c_str(), taipan_last_error(s).c_str());
+    CHECK(loaded);
+    auto t0 = std::chrono::steady_clock::now();
+    bool ran = loaded && taipan_run(s);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ok) *ok = ran;
+    TaipanStop stop = taipan_stop_reason(s);
+    // stopped or not, nothing here may take long or keep more than the hard ceiling
+    if (ms > 1000) std::printf("slow, %.0f ms: %s\n", ms, source.substr(0, 200).c_str());
+    CHECK(ms < 1000);
+    if (limits.maxHeapBytes) CHECK(taipan_heap_bytes(s) <= 2 * limits.maxHeapBytes + (1 << 20));
+    // the state survives: a new budget runs new code
+    if (stop == TaipanStop::Steps || stop == TaipanStop::Time) {
+        taipan_reset_budget(s);
+        CHECK(taipan_load_string(s, "int after = 0\nfor int i in range(100) { after += 1 }\n", "after"));
+        CHECK(taipan_run(s));
+        CHECK(taipan_get_global(s, "after").asInt() == 100);
+    }
+    taipan_destroy(s);
+    return stop;
+}
+
+static void testLimits() {
+    TaipanLimits l;
+    l.maxSteps = 200000;
+    l.maxHeapBytes = 8 << 20;
+    const char* steps[] = {
+        "while true { }",
+        "for int i in range(1000000000) { }",
+        "func f() { f2() }\nfunc f2() { }\nwhile true { f() }",
+        // not catchable
+        "while true { try { while true { } } catch e { } }",
+        "func f(int n) { if n > 0 { f(n - 1)\n f(n - 1) } }\nf(60)",
+        // callbacks from native code
+        "list<int> a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\nfunc g(int d) { a.forEach((int x) -> { if d > 0 { g(d - 1) } }) }\ng(10)",
+        // operators call script code without a call instruction
+        "class V { int n = 0\n operator +(V o) -> V { V r = V()\n r.n = this.n - 1\n if r.n > 0 { V x = r + o\n x = r + o }\n return r } }\nV v = V()\nv.n = 17\nV w = v + v",
+        // a coroutine does not get its own budget
+        "coroutine c() { while true { } }\nwhile true { start c() }",
+        // a coroutine hits the limit, its parent must stop as well
+        "coroutine c() { while true { } }\nstart c()\nwhile true { }",
+        // cheap calls, expensive library functions
+        "list<int> a = range(100000)\nwhile true { a.contains(-1) }",
+        "list<int> a = range(100000)\nwhile true { a.sort() }",
+        "str h = str.repeat(\"a\", 1000000)\nstr n = str.repeat(\"a\", 500000) + \"b\"\nstr.contains(h, n)",
+        "str x = str.repeat(\"a\", 1000000)\nstr a = x + \"1\"\nstr b = x + \"2\"\nlist<str> l = []\nfor int i in range(20000) { l.add(a)\n l.add(b) }\nl.sort()",
+        // shared references make the printed form exponential
+        "list<any> a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\nfor int i in range(8) { a = [a, a, a, a, a, a, a, a, a, a] }\nstr s = toStr(a)",
+        "list<any> a = [1]\nfor int i in range(90) { a = [a, a] }\nstr s = json.stringify(a)",
+    };
+    for (const char* src : steps) {
+        TaipanStop r = runLimited(src, l);
+        if (r != TaipanStop::Steps) std::printf("expected a step stop (got %d): %s\n", (int)r, src);
+        CHECK(r == TaipanStop::Steps);
+    }
+
+    TaipanLimits m;
+    m.maxHeapBytes = 8 << 20;
+    const char* memory[] = {
+        "list<int> a = []\nwhile true { a.add(1) }",
+        "list<int> a = range(1000000000000)",
+        "str s = str.repeat(\"abcdefgh\", 1000000000)",
+        "str s = \"x\"\nwhile true { s = s + s }",
+        "str s = \"x\"\nwhile true { s = f\"{s}{s}\" }",
+        "dict<int, int> d = {}\nint i = 0\nwhile true { d[i] = i\n i += 1 }",
+        "list<any> a = []\nwhile true { a = [a] }",
+        "class N { any next = null }\nN n = N()\nwhile true { N m = N()\n m.next = n\n n = m }",
+        "coroutine c() { wait(1.0) }\nlist<any> a = []\nwhile true { a.add(start c()) }",
+        "str a = str.repeat(\"a\", 100000)\nstr s = str.replace(a, \"a\", a)",
+        "str a = str.repeat(\"a\", 1000000)\nlist<str> l = []\nfor int i in range(1000) { l.add(a) }\nstr s = l.join(\"\")",
+        "list<int> a = range(400000)\nlist<any> b = []\nwhile true { b.add(a.copy()) }",
+        "while true { try { list<int> a = []\n while true { a.add(1) } } catch e { } }",
+    };
+    for (const char* src : memory) {
+        TaipanStop r = runLimited(src, m);
+        if (r != TaipanStop::Memory) std::printf("expected a memory stop (got %d): %s\n", (int)r, src);
+        CHECK(r == TaipanStop::Memory);
+    }
+
+    // garbage is not use
+    bool ok = false;
+    CHECK(runLimited("for int i in range(200000) { list<int> a = [1, 2, 3, 4, 5, 6, 7, 8] }\n"
+                     "for int i in range(200) { str s = str.repeat(\"a\", 100000) + toStr(i) }", m, &ok) == TaipanStop::None);
+    CHECK(ok);
+    // endless recursion stays an ordinary, catchable error
+    CHECK(runLimited("func f() { f() }\ntry { f() } catch e { }", l, &ok) == TaipanStop::None);
+    CHECK(ok);
+    // coroutines starting each other nest on the C++ stack
+    runLimited("coroutine c() { start c() }\nstart c()", l);
+    // recursion through native code is a script error well before the C++ stack ends
+    CHECK(runLimited("bool caught = false\nlist<int> a = [1]\nfunc g() { a.forEach((int x) -> { g() }) }\n"
+                     "try { g() } catch e { caught = true }\nif !caught { throw \"no error\" }", l, &ok) == TaipanStop::None);
+    CHECK(ok);
+    // malformed input to a library function is a script error, not a C++ exception
+    CHECK(runLimited("try { any a = json.parse(\"\\\"\\\\uzzzz\\\"\") } catch e { }", l, &ok) == TaipanStop::None);
+    CHECK(ok);
+
+    TaipanLimits t;
+    t.maxMillis = 20;
+    CHECK(runLimited("while true { }", t) == TaipanStop::Time);
+
+    // steps do not depend on the machine: the same script uses the same number
+    int64_t used[2];
+    for (int64_t& u : used) {
+        TaipanState* s = taipan_create();
+        taipan_set_limits(s, l);
+        CHECK(taipan_load_string(s, "int n = 0\nfor int i in range(1000) { n += i }\n", "steps"));
+        CHECK(taipan_run(s));
+        u = taipan_steps_used(s);
+        taipan_destroy(s);
+    }
+    CHECK(used[0] == used[1] && used[0] >= 1000 && used[0] < 5000);
+
+    // a long function costs more than a short one
+    int64_t cost[2];
+    for (int i = 0; i < 2; i++) {
+        TaipanState* s = taipan_create();
+        taipan_set_limits(s, l);
+        std::string body;
+        for (int k = 0; k < (i ? 2000 : 1); k++) body += "x = x * 3 + 1\n";
+        CHECK(taipan_load_string(s, ("int x = 0\nfunc f() {\n" + body + "}\nfor int i in range(100) { f() }\n").c_str(), "cost"));
+        CHECK(taipan_run(s));
+        cost[i] = taipan_steps_used(s);
+        taipan_destroy(s);
+    }
+    CHECK(cost[1] > 20 * cost[0]);
+
+    // two states do not share the random generator
+    TaipanState* a = taipan_create();
+    TaipanState* b = taipan_create();
+    double seq[2];
+    for (int i = 0; i < 2; i++) {
+        CHECK(taipan_load_string(a, "math.seed(7)", "seed"));
+        CHECK(taipan_run(a));
+        if (i == 1) {
+            CHECK(taipan_load_string(b, "math.seed(99)", "seed"));
+            CHECK(taipan_run(b));
+        }
+        CHECK(taipan_load_string(a, "float r = math.random()", i ? "r1" : "r0"));
+        CHECK(taipan_run(a));
+        seq[i] = taipan_get_global(a, "r").asFloat();
+    }
+    CHECK(seq[0] == seq[1]);
+    taipan_destroy(a);
+    taipan_destroy(b);
+}
+
+// One coroutine out of budget must not cost the others their turn for good.
+static void testLimitedCoroutines() {
+    TaipanState* s = taipan_create();
+    taipan_set_warnings(s, false);
+    taipan_set_error_handler(s, [](const std::string&) {});
+    TaipanLimits l;
+    l.maxSteps = 10000;
+    taipan_set_limits(s, l);
+    CHECK(taipan_load_string(s, "int good = 0\ncoroutine bad() { wait(0.1)\n while true { } }\n"
+                                "coroutine fine() { while true { wait(0.1)\n good += 1 } }\nstart bad()\nstart fine()\n", "co"));
+    CHECK(taipan_run(s));
+    for (int i = 0; i < 5; i++) {
+        taipan_reset_budget(s);
+        taipan_update(s, 0.11);
+        CHECK((taipan_stop_reason(s) == TaipanStop::Steps) == (i == 0));
+    }
+    CHECK(taipan_get_global(s, "good").asInt() == 4);
+    CHECK(taipan_coroutine_count(s) == 1);
+    taipan_destroy(s);
+}
+
+static std::string repeated(const std::string& s, int n) {
+    std::string r;
+    for (int i = 0; i < n; i++) r += s;
+    return r;
+}
+
+static bool compiles(const std::string& source) {
+    TaipanState* s = taipan_create();
+    taipan_set_warnings(s, false);
+    taipan_set_error_handler(s, [](const std::string&) {});
+    bool ok = taipan_load_string(s, source.c_str(), "deep");
+    taipan_destroy(s);
+    return ok;
+}
+
+static void testDeepSource() {
+    const int n = 20000;
+    CHECK(!compiles("int a = " + repeated("(", n) + "1" + repeated(")", n)));
+    CHECK(!compiles("int a = 1" + repeated(" + 1", n)));
+    CHECK(!compiles("int a = " + repeated("-", n) + "1"));
+    CHECK(!compiles("any a = " + repeated("[", n) + repeated("]", n)));
+    CHECK(!compiles("func f() -> any { return null }\nany a = f" + repeated("()", n)));
+    CHECK(!compiles(repeated("{", n) + repeated("}", n)));
+    CHECK(!compiles("int a = 0\nif a == 1 { }" + repeated(" else if a == 2 { }", n)));
+    CHECK(!compiles(repeated("list<", n) + "int" + repeated(">", n) + " a = []"));
+    CHECK(!compiles("any a = " + repeated("() -> ", n) + "1"));
+    // chains hidden inside nesting add up
+    std::string e = "1";
+    for (int i = 0; i < 60; i++) e = "(" + e + repeated(" + 1", 60) + ")";
+    CHECK(!compiles("int a = " + e));
+    // right at the limits: must compile without overflowing the stack
+    CHECK(compiles("int a = 1" + repeated(" + 1", 145)));
+    CHECK(compiles("int a = " + repeated("(", 95) + "1" + repeated(")", 95)));
+    CHECK(compiles(repeated("{", 95) + repeated("}", 95)));
+    CHECK(compiles("int a = 0\nif a == 1 { }" + repeated(" else if a == 2 { }", 95)));
+}
+
+static void testDiskAccess() {
+    writeFile("on_disk.tp", "int secret = 1\n");
+    TaipanState* s = taipan_create();
+    taipan_set_error_handler(s, [](const std::string&) {});
+    taipan_set_script_root(s, ".");
+    CHECK(taipan_load_file(s, "on_disk.tp"));
+    taipan_destroy(s);
+
+    s = taipan_create();
+    taipan_set_error_handler(s, [](const std::string&) {});
+    taipan_set_script_root(s, ".");
+    taipan_set_disk_access(s, false);
+    CHECK(!taipan_load_file(s, "on_disk.tp"));
+    CHECK(!taipan_load_string(s, "import on_disk\n", "a"));
+    taipan_set_file_reader(s, [](const std::string& path, std::string& out) {
+        if (path.find("mine") == std::string::npos) return false;
+        out = "int v = 5\n";
+        return true;
+    });
+    CHECK(!taipan_load_string(s, "import on_disk\n", "b"));
+    CHECK(taipan_load_string(s, "import mine\nint got = mine.v\n", "c"));
+    CHECK(taipan_run(s));
+    CHECK(taipan_get_global(s, "got").asInt() == 5);
+    taipan_destroy(s);
+}
+
 int main() {
     testNumericFastPath();
     testHotReload();
@@ -503,6 +745,10 @@ int main() {
     testBindings();
     testRuntimeError();
     testFileReader();
+    testLimits();
+    testLimitedCoroutines();
+    testDeepSource();
+    testDiskAccess();
     if (failures == 0) std::printf("api_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

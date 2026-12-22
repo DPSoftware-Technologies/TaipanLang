@@ -256,7 +256,14 @@ void VM::pushFrame(ObjThread* th, ObjClosure* cl, int calleeIdx, int argc, bool 
     if (th->frames.size() >= 4000) rtError("stack overflow", "too many nested calls (infinite recursion?)");
     ValueStack& S = th->stack;
     if (p->maxStack == 0) p->maxStack = computeMaxStack(p);
-    S.reserve((size_t)calleeIdx + (size_t)p->maxStack + 16);
+    if (p->extraSteps < 0) p->extraSteps = (int)(p->code.size() >> 6);
+    fuel -= p->extraSteps;
+    size_t need = (size_t)calleeIdx + (size_t)p->maxStack + 16;
+    if (need > S.cap) {
+        heapExtra(need * sizeof(Value));
+        S.reserve(need);
+        resized(th, sizeof(ObjThread) + S.cap * sizeof(Value));
+    }
     int fixed = p->variadic ? p->numParams - 1 : p->numParams;
     if (argc < p->minParams || (!p->variadic && argc > p->numParams)) {
         std::string expect = p->variadic ? "at least " + std::to_string(p->minParams)
@@ -271,6 +278,7 @@ void VM::pushFrame(ObjThread* th, ObjClosure* cl, int calleeIdx, int argc, bool 
         ObjList* rest = newList();
         if (extra > 0) {
             rest->items.assign(S.end() - extra, S.end());
+            listResized(rest);
             S.resize(S.size() - extra);
         } else {
             for (int i = argc; i < fixed; i++) S.push_back(Value());
@@ -412,21 +420,7 @@ void VM::invoke(ObjThread* th, ObjString* name, int argc) {
         TaipanArgs args = makeArgs(*this, S.data + ri + 1, argc);
         TaipanMethodFn fn = it->second.fn;
         Value r;
-        size_t mark = tempRoots.size();
-        hostDepth++;
-        try {
-            r = hostToValue(*this, fn(v->data, std::move(args)));
-        } catch (HostError& e) {
-            hostDepth--;
-            tempRoots.resize(mark);
-            rtError("native error", e.message);
-        } catch (...) {
-            hostDepth--;
-            tempRoots.resize(mark);
-            throw;
-        }
-        hostDepth--;
-        tempRoots.resize(mark);
+        r = guardHost(*this, [&]() { return hostToValue(*this, fn(v->data, std::move(args))); });
         S.top = (size_t)ri;
         S.push_back(r);
         return;
@@ -506,28 +500,52 @@ bool VM::invokeBuiltin(ObjThread* th, ObjString* name, int argc) {
     return true;
 }
 
+// Script code re-entered from C++. Cleans up in a destructor rather than in a
+// catch block that rethrows: MSVC keeps the stack below such a block alive, so an
+// error passing through many levels would need a lot more stack than the calls did.
+struct Reentry {
+    VM& vm;
+    ObjThread* th;
+    size_t top, frames;
+    bool done = false;
+    Reentry(VM& v, ObjThread* t, size_t savedTop, size_t savedFrames) : vm(v), th(t), top(savedTop), frames(savedFrames) {
+        th->nativeDepth++;
+        vm.nativeCallDepth++;
+    }
+    ~Reentry() {
+        th->nativeDepth--;
+        vm.nativeCallDepth--;
+        if (done) return;
+        vm.closeUpvalues(th, (int)top);
+        th->frames.resize(frames);
+        th->stack.resize(top); // shrinks: never allocates
+    }
+};
+
+// Called wherever the interpreter is about to nest on the C++ stack.
+void VM::checkNativeStack() {
+    char here = 0;
+    uintptr_t at = reinterpret_cast<uintptr_t>(&here);
+    size_t used = at < stackBase ? stackBase - at : at - stackBase;
+    if (nativeCallDepth > 200 || used > kMaxNativeStack) {
+        rtError("stack overflow", "too many nested calls through native code (callbacks, operators, coroutines)");
+    }
+}
+
 Value VM::callValue(const Value& fn, const std::vector<Value>& args) {
     ObjThread* th = current;
-    if (nativeCallDepth > 200) rtError("stack overflow", "too many nested native calls");
+    checkNativeStack();
+    charge(1);
     size_t savedTop = th->stack.size();
     size_t savedFrames = th->frames.size();
     th->stack.push_back(fn);
     for (auto& a : args) th->stack.push_back(a);
-    th->nativeDepth++;
-    nativeCallDepth++;
-    try {
+    {
+        Reentry guard(*this, th, savedTop, savedFrames);
         callSetup(th, (int)args.size());
         if (th->frames.size() > savedFrames) run(th, savedFrames);
-    } catch (...) {
-        th->nativeDepth--;
-        nativeCallDepth--;
-        closeUpvalues(th, (int)savedTop);
-        th->frames.resize(savedFrames);
-        th->stack.resize(savedTop);
-        throw;
+        guard.done = true;
     }
-    th->nativeDepth--;
-    nativeCallDepth--;
     Value result = th->stack.back();
     th->stack.resize(savedTop);
     return result;
@@ -536,26 +554,18 @@ Value VM::callValue(const Value& fn, const std::vector<Value>& args) {
 // Calls a script method with `recv` as `this` (used by overloaded operators).
 Value VM::callMethod(const Value& recv, ObjClosure* method, const std::vector<Value>& args) {
     ObjThread* th = current;
-    if (nativeCallDepth > 200) rtError("stack overflow", "too many nested native calls");
+    checkNativeStack();
+    charge(1);
     size_t savedTop = th->stack.size();
     size_t savedFrames = th->frames.size();
     th->stack.push_back(recv);
     for (auto& a : args) th->stack.push_back(a);
-    th->nativeDepth++;
-    nativeCallDepth++;
-    try {
+    {
+        Reentry guard(*this, th, savedTop, savedFrames);
         pushFrame(th, method, (int)savedTop, (int)args.size(), false);
         run(th, savedFrames);
-    } catch (...) {
-        th->nativeDepth--;
-        nativeCallDepth--;
-        closeUpvalues(th, (int)savedTop);
-        th->frames.resize(savedFrames);
-        th->stack.resize(savedTop);
-        throw;
+        guard.done = true;
     }
-    th->nativeDepth--;
-    nativeCallDepth--;
     Value result = th->stack.back();
     th->stack.resize(savedTop);
     return result;
@@ -662,6 +672,13 @@ void VM::finishThread(ObjThread* th) {
 }
 
 ObjThread* VM::startCoroutine(ObjThread* from, int argc) {
+    checkNativeStack();
+    charge(1);
+    struct Depth { // a coroutine runs on the C++ stack until its first wait()
+        int& d;
+        explicit Depth(int& n) : d(n) { d++; }
+        ~Depth() { d--; }
+    } depth(nativeCallDepth);
     ValueStack& S = from->stack;
     int ci = (int)S.size() - argc - 1;
     ObjThread* co = newThread();
@@ -714,6 +731,8 @@ void VM::update(double dt) {
     size_t mark = tempRoots.size();
     for (auto* t : due) tempRoots.push_back(Value::object(t));
     for (auto* t : due) {
+        if (stop != TaipanStop::None) break; // out of budget: the rest stay due
+        fuel--;
         if (t->state == ThreadState::Suspended) resume(t);
     }
     tempRoots.resize(mark);
@@ -989,7 +1008,7 @@ void VM::setIndex(const Value& obj, const Value& idx, const Value& v) {
     case OT::Dict: {
         auto* d = static_cast<ObjDict*>(obj.o);
         if (idx.isNull()) rtError("invalid key", "null cannot be used as a dict key");
-        d->put(idx, v);
+        dictPut(d, idx, v);
         barrier(d, idx);
         barrier(d, v);
         return;
@@ -1094,16 +1113,27 @@ NativeClass* VM::nativeTypeByName(const std::string& name) const {
 // ---------------------------------------------------------------------------
 VM::RunResult VM::run(ObjThread* th, size_t baseFrames) {
     for (;;) {
+        ScriptError error; // rethrown outside the catch blocks, see Reentry
         try {
             return execute(th, baseFrames);
         } catch (ScriptError& e) {
-            if (!unwindTo(th, baseFrames, e)) throw;
+            error = std::move(e);
+        } catch (std::exception& ex) {
+            // out of memory, or a bug in a native: end the script, not the host
+            error.fatal = true;
+            error.title = "internal error";
+            error.label = ex.what();
+            locate(error);
         }
+        if (!unwindTo(th, baseFrames, error)) throw error;
     }
 }
 
 bool VM::unwindTo(ObjThread* th, size_t baseFrames, const ScriptError& e) {
-    if (!th->handlers.empty()) {
+    if (e.fatal) {
+        while (!th->handlers.empty() && th->handlers.back().frameIndex >= (int)baseFrames) th->handlers.pop_back();
+    }
+    if (!e.fatal && !th->handlers.empty()) {
         Handler h = th->handlers.back();
         if (h.frameIndex >= (int)baseFrames && h.frameIndex < (int)th->frames.size()) {
             th->handlers.pop_back();
@@ -1138,7 +1168,8 @@ static bool compareValues(VM& vm, Value a, Value b, int op) {
             c = x < y ? -1 : x > y ? 1 : 0;
         }
     } else if (isStr(a) && isStr(b)) {
-        c = asStr(a)->s.compare(asStr(b)->s);
+        vm.charge(a.o == b.o ? 0 : std::min(asStr(a)->s.size(), asStr(b)->s.size()) / 64);
+        c = a.o == b.o ? 0 : asStr(a)->s.compare(asStr(b)->s);
     } else {
         // overloaded operators; >, >= and <= fall back to <
         Value out;
@@ -1271,9 +1302,10 @@ VM::RunResult VM::execute(ObjThread* th, size_t baseFrames) {
         frame->lastOp = (int)(opStart - code);                  \
     } while (0)
 #define READ() (*ip++)
-#define SAFEPOINT()                                             \
+#define SAFEPOINT() SAFEPOINT_COST(1)
+#define SAFEPOINT_COST(steps)                                   \
     do {                                                        \
-        if (gcRequested | gcStress) {                           \
+        if (((fuel -= (steps)) < 0) | gcRequested | gcStress) { \
             SYNC();                                             \
             safepoint();                                        \
         }                                                       \
@@ -1758,7 +1790,7 @@ VM::RunResult VM::execute(ObjThread* th, size_t baseFrames) {
     CASE(LOOP) {
         int off = READ();
         ip -= off;
-        SAFEPOINT();
+        SAFEPOINT_COST(1 + (off >> 4)); // a long loop body is more than one step
         NEXT;
     }
 
@@ -1912,6 +1944,7 @@ VM::RunResult VM::execute(ObjThread* th, size_t baseFrames) {
         int n = READ();
         ObjList* l = newList(OT::List);
         l->items.assign(sp - n, sp);
+        if (n > 0) listResized(l);
         sp -= n;
         *sp++ = Value::object(l);
         NEXT;
@@ -1920,6 +1953,7 @@ VM::RunResult VM::execute(ObjThread* th, size_t baseFrames) {
         int n = READ();
         ObjList* l = newList(OT::Tuple);
         l->items.assign(sp - n, sp);
+        if (n > 0) listResized(l);
         sp -= n;
         *sp++ = Value::object(l);
         NEXT;
@@ -1933,7 +1967,7 @@ VM::RunResult VM::execute(ObjThread* th, size_t baseFrames) {
                 SYNC();
                 rtError("invalid key", "null cannot be used as a dict key");
             }
-            d->put(start[2 * i], start[2 * i + 1]);
+            dictPut(d, start[2 * i], start[2 * i + 1]);
         }
         sp = start;
         *sp++ = Value::object(d);
@@ -1961,7 +1995,10 @@ VM::RunResult VM::execute(ObjThread* th, size_t baseFrames) {
         {
             // scoped: a computed-goto NEXT must not skip this destructor
             std::string r;
-            for (Value* v = sp - n; v < sp; v++) r += toStr(*v);
+            for (Value* v = sp - n; v < sp; v++) {
+                r += toStr(*v);
+                heapExtra(r.size());
+            }
             s = strv(r);
         }
         sp -= n;
@@ -2053,7 +2090,7 @@ VM::RunResult VM::execute(ObjThread* th, size_t baseFrames) {
         if (step > 0 ? i < slots[base + 1].i : i > slots[base + 1].i) {
             slots[var] = Value::integer(i);
             ip -= off;
-            SAFEPOINT();
+            SAFEPOINT_COST(1 + (off >> 4));
         }
         NEXT;
     }
@@ -2150,6 +2187,7 @@ VM::RunResult VM::execute(ObjThread* th, size_t baseFrames) {
         int g = READ();
         auto* c = static_cast<ObjClass*>(sp[-1].o);
         ObjModule* m = cl->module;
+        resized(c, sizeof(ObjClass) + 96 * (c->fields.size() + c->methods.size() + c->statics.size() + c->staticMethods.size()));
         if (g < (int)m->defined.size() && m->defined[g] && m->globals[g].isObj() &&
             m->globals[g].o->type == OT::Class && static_cast<ObjClass*>(m->globals[g].o)->qual == c->qual) {
             // hot reload: update the existing class in place so live instances get the new code
@@ -2261,6 +2299,7 @@ VM::RunResult VM::execute(ObjThread* th, size_t baseFrames) {
 #undef SYNC
 #undef READ
 #undef SAFEPOINT
+#undef SAFEPOINT_COST
 #undef STR
 #undef CASE
 #undef NEXT

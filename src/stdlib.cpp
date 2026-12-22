@@ -16,11 +16,6 @@
 
 namespace tp {
 
-static std::mt19937_64& rng() {
-    static std::mt19937_64 r((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    return r;
-}
-
 static bool isStrV(const Value& v) { return v.isObj() && v.o->type == OT::String; }
 
 static const std::string& argStr(VM& vm, Value* a, int argc, int i, const char* fn) {
@@ -29,6 +24,12 @@ static const std::string& argStr(VM& vm, Value* a, int argc, int i, const char* 
                                         (i < argc ? vm.typeName(a[i]) : std::string("nothing")) + "'");
     }
     return static_cast<ObjString*>(a[i].o)->s;
+}
+
+// std::string::find for library functions: what a bad needle can cost is charged up front.
+static size_t findStr(VM& vm, const std::string& s, const std::string& needle, size_t from = 0) {
+    vm.charge((size_t)((double)(s.size() - std::min(from, s.size())) * (double)(needle.size() + 16) / 1024.0));
+    return s.find(needle, from);
 }
 
 static double argNum(VM& vm, Value* a, int argc, int i, const char* fn) {
@@ -126,7 +127,9 @@ struct JsonParser {
             case 'b': out += '\b'; break;
             case 'f': out += '\f'; break;
             case 'u': {
-                if (i + 4 > s.size()) fail("bad \\u escape");
+                if (i + 4 > s.size() || !std::all_of(s.begin() + i, s.begin() + i + 4, [](unsigned char h) { return isxdigit(h); })) {
+                    fail("bad \\u escape");
+                }
                 unsigned cp = (unsigned)std::stoul(s.substr(i, 4), nullptr, 16);
                 i += 4;
                 if (cp < 0x80) out += (char)cp;
@@ -169,7 +172,7 @@ struct JsonParser {
                 if (i >= s.size() || s[i] != ':') fail("expected ':'");
                 i++;
                 Value v = value(depth + 1);
-                d->put(k, v);
+                vm.dictPut(d, k, v);
                 ws();
                 if (i < s.size() && s[i] == ',') {
                     i++;
@@ -192,7 +195,7 @@ struct JsonParser {
                 return Value::object(l);
             }
             while (true) {
-                l->items.push_back(value(depth + 1));
+                vm.append(l, value(depth + 1));
                 ws();
                 if (i < s.size() && s[i] == ',') {
                     i++;
@@ -241,6 +244,8 @@ struct JsonParser {
 
 void jsonWrite(VM& vm, const Value& v, std::string& out, int depth) {
     if (depth > 100) vm.rtError("invalid json", "structure too deep (cycle?)");
+    vm.charge(1);
+    vm.heapExtra(out.size());
     switch (v.t) {
     case VT::Null: out += "null"; return;
     case VT::Bool: out += v.b ? "true" : "false"; return;
@@ -253,6 +258,7 @@ void jsonWrite(VM& vm, const Value& v, std::string& out, int depth) {
     }
     switch (v.o->type) {
     case OT::String: {
+        vm.charge(static_cast<ObjString*>(v.o)->s.size() / 16);
         out += '"';
         for (unsigned char c : static_cast<ObjString*>(v.o)->s) {
             switch (c) {
@@ -331,22 +337,32 @@ std::string utf8Upper(const std::string& s, bool upper) {
 // ---------------------------------------------------------------------------
 static bool lessDefault(VM& vm, const Value& a, const Value& b) {
     if (a.isNum() && b.isNum()) return a.num() < b.num();
-    if (isStrV(a) && isStrV(b)) return static_cast<ObjString*>(a.o)->s < static_cast<ObjString*>(b.o)->s;
+    if (isStrV(a) && isStrV(b)) {
+        if (a.o == b.o) return false;
+        const std::string& x = static_cast<ObjString*>(a.o)->s;
+        const std::string& y = static_cast<ObjString*>(b.o)->s;
+        vm.charge(std::min(x.size(), y.size()) / 64);
+        return x < y;
+    }
     vm.rtError("cannot sort", "cannot compare '" + vm.typeName(a) + "' with '" + vm.typeName(b) + "' (pass a comparison function)");
 }
 
 Value VM::builtinListMethod(ObjList* l, int id, Value* argv, int argc) {
     auto& items = l->items;
+    // everything but add, pop, clear, isEmpty and the callback methods walks the list
+    if (id != 0 && id != 4 && id != 7 && id != 8 && id != 9 && id != 10 && id != 16) charge(items.size() / 16);
     switch (id) {
     case 0: // add
-        items.push_back(argv[0]);
+        append(l, argv[0]);
         barrier(l, argv[0]);
         return Value();
     case 1: { // insert
         int64_t i = argInt(*this, argv, argc, 0, "insert");
         if (i < 0) i += (int64_t)items.size() + 1;
         if (i < 0 || i > (int64_t)items.size()) rtError("index out of range", "insert position " + std::to_string(argv[0].i) + " is out of range");
-        items.insert(items.begin() + i, argv[1]);
+        append(l, Value()); // grows the list
+        std::move_backward(items.begin() + i, items.end() - 1, items.end());
+        items[(size_t)i] = argv[1];
         barrier(l, argv[1]);
         return Value();
     }
@@ -396,7 +412,7 @@ Value VM::builtinListMethod(ObjList* l, int id, Value* argv, int argc) {
         tempRoots.push_back(Value::object(out));
         for (size_t i = 0; i < l->items.size(); i++) {
             Value r = callValue(fn, {l->items[i]});
-            out->items.push_back(r);
+            append(out, r);
             barrier(out, r);
         }
         tempRoots.pop_back();
@@ -409,7 +425,7 @@ Value VM::builtinListMethod(ObjList* l, int id, Value* argv, int argc) {
         for (size_t i = 0; i < l->items.size(); i++) {
             Value item = l->items[i];
             if (truthy(callValue(fn, {item}))) {
-                out->items.push_back(item);
+                append(out, item);
                 barrier(out, item);
             }
         }
@@ -417,8 +433,11 @@ Value VM::builtinListMethod(ObjList* l, int id, Value* argv, int argc) {
         return Value::object(out);
     }
     case 11: { // sort
+        heapExtra(items.size() * sizeof(Value));
+        charge(items.size());
         ObjList* copy = newList();
         copy->items = items;
+        listResized(copy);
         tempRoots.push_back(Value::object(copy));
         if (argc > 0 && !argv[0].isNull()) {
             Value fn = argv[0];
@@ -429,6 +448,7 @@ Value VM::builtinListMethod(ObjList* l, int id, Value* argv, int argc) {
                              [&](const Value& a, const Value& b) { return lessDefault(*this, a, b); });
         }
         l->items = copy->items;
+        listResized(l);
         touch(l);
         tempRoots.pop_back();
         return Value();
@@ -443,7 +463,9 @@ Value VM::builtinListMethod(ObjList* l, int id, Value* argv, int argc) {
         a = std::max<int64_t>(0, std::min(a, n));
         b = std::max<int64_t>(a, std::min(b, n));
         ObjList* out = newList();
+        heapExtra((size_t)(b - a) * sizeof(Value));
         out->items.assign(items.begin() + a, items.begin() + b);
+        listResized(out);
         return Value::object(out);
     }
     case 14: { // join
@@ -452,12 +474,16 @@ Value VM::builtinListMethod(ObjList* l, int id, Value* argv, int argc) {
         for (size_t i = 0; i < items.size(); i++) {
             if (i) r += sep;
             r += toStr(items[i]);
+            heapExtra(r.size());
+            charge(1 + sep.size() / 64);
         }
         return strv(r);
     }
     case 15: { // copy
+        heapExtra(items.size() * sizeof(Value));
         ObjList* out = newList();
         out->items = items;
+        listResized(out);
         return Value::object(out);
     }
     case 16: return Value::boolean(items.empty());
@@ -470,11 +496,13 @@ Value VM::builtinDictMethod(ObjDict* d, int id, Value* argv, int argc) {
     switch (id) {
     case 0: case 1: { // keys, values
         ObjList* out = newList();
-        for (auto& e : d->entries) out->items.push_back(id == 0 ? e.first : e.second);
+        for (auto& e : d->entries) append(out, id == 0 ? e.first : e.second);
         return Value::object(out);
     }
     case 2: case 3: return Value::boolean(d->find(argv[0]) != nullptr);
-    case 4: return Value::boolean(d->remove(argv[0]));
+    case 4:
+        charge(d->entries.size() / 4);
+        return Value::boolean(d->remove(argv[0]));
     case 5: {
         Value* v = d->find(argv[0]);
         return v ? *v : argv[1];
@@ -482,8 +510,11 @@ Value VM::builtinDictMethod(ObjDict* d, int id, Value* argv, int argc) {
     case 6: d->clear(); return Value();
     case 7: {
         ObjDict* out = newDict();
+        heapExtra(d->gcSize);
+        charge(d->entries.size() / 4);
         out->entries = d->entries;
         out->index = d->index;
+        resized(out, d->gcSize);
         return Value::object(out);
     }
     case 8: return Value::boolean(d->entries.empty());
@@ -495,6 +526,7 @@ Value VM::builtinDictMethod(ObjDict* d, int id, Value* argv, int argc) {
 // Core library
 // ---------------------------------------------------------------------------
 void VM::openCore() {
+    rng.seed((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count());
     auto out = [this](const std::string& s) {
         if (printHandler) printHandler(s);
         else {
@@ -524,7 +556,7 @@ void VM::openCore() {
         }
         if (step == 0) rtError("invalid range", "range() step cannot be 0");
         ObjList* l = newList();
-        for (int64_t i = start; step > 0 ? i < end : i > end; i += step) l->items.push_back(Value::integer(i));
+        for (int64_t i = start; step > 0 ? i < end : i > end; i += step) append(l, Value::integer(i));
         return Value::object(l);
     }, "(int, int=, int=) -> list<int>");
 
@@ -628,16 +660,16 @@ void VM::openCore() {
         double x = argNum(*this, a, argc, 0, "math.lerp"), y = argNum(*this, a, argc, 1, "math.lerp"), t = argNum(*this, a, argc, 2, "math.lerp");
         return Value::number(x + (y - x) * t);
     }, "(float, float, float) -> float");
-    defineNative("math.random", [](VM&, Value*, int) {
-        return Value::number(std::uniform_real_distribution<double>(0.0, 1.0)(rng()));
+    defineNative("math.random", [this](VM&, Value*, int) {
+        return Value::number(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
     }, "() -> float");
     defineNative("math.randomInt", [this](VM&, Value* a, int argc) {
         int64_t lo = argInt(*this, a, argc, 0, "math.randomInt"), hi = argInt(*this, a, argc, 1, "math.randomInt");
         if (hi < lo) rtError("invalid range", "math.randomInt: max is smaller than min");
-        return Value::integer(std::uniform_int_distribution<int64_t>(lo, hi)(rng()));
+        return Value::integer(std::uniform_int_distribution<int64_t>(lo, hi)(rng));
     }, "(int, int) -> int");
     defineNative("math.seed", [this](VM&, Value* a, int argc) {
-        rng().seed((uint64_t)argInt(*this, a, argc, 0, "math.seed"));
+        rng.seed((uint64_t)argInt(*this, a, argc, 0, "math.seed"));
         return Value();
     }, "(int)");
     {
@@ -664,14 +696,15 @@ void VM::openCore() {
         ObjList* l = newList();
         tempRoots.push_back(Value::object(l));
         if (d.empty()) {
-            for (char c : s) l->items.push_back(strv(std::string(1, c)));
+            for (char c : s) append(l, strv(std::string(1, c)));
         } else {
             size_t start = 0, pos;
+            charge((size_t)((double)s.size() * (double)(d.size() + 16) / 1024.0));
             while ((pos = s.find(d, start)) != std::string::npos) {
-                l->items.push_back(strv(s.substr(start, pos - start)));
+                append(l, strv(s.substr(start, pos - start)));
                 start = pos + d.size();
             }
-            l->items.push_back(strv(s.substr(start)));
+            append(l, strv(s.substr(start)));
         }
         tempRoots.pop_back();
         return Value::object(l);
@@ -684,7 +717,7 @@ void VM::openCore() {
         return strv(s.substr(b, e - b + 1));
     }, "(str) -> str");
     defineNative("str.contains", [this](VM&, Value* a, int argc) {
-        return Value::boolean(argStr(*this, a, argc, 0, "str.contains").find(argStr(*this, a, argc, 1, "str.contains")) != std::string::npos);
+        return Value::boolean(findStr(*this, argStr(*this, a, argc, 0, "str.contains"), argStr(*this, a, argc, 1, "str.contains")) != std::string::npos);
     }, "(str, str) -> bool");
     defineNative("str.startsWith", [this](VM&, Value* a, int argc) {
         const std::string& s = argStr(*this, a, argc, 0, "str.startsWith");
@@ -696,7 +729,7 @@ void VM::openCore() {
         return Value::boolean(s.size() >= x.size() && s.compare(s.size() - x.size(), x.size(), x) == 0);
     }, "(str, str) -> bool");
     defineNative("str.indexOf", [this](VM&, Value* a, int argc) {
-        size_t p = argStr(*this, a, argc, 0, "str.indexOf").find(argStr(*this, a, argc, 1, "str.indexOf"));
+        size_t p = findStr(*this, argStr(*this, a, argc, 0, "str.indexOf"), argStr(*this, a, argc, 1, "str.indexOf"));
         return Value::integer(p == std::string::npos ? -1 : (int64_t)p);
     }, "(str, str) -> int");
     defineNative("str.replace", [this](VM&, Value* a, int argc) {
@@ -706,8 +739,11 @@ void VM::openCore() {
         if (from.empty()) return strv(s);
         std::string r;
         size_t start = 0, pos;
+        charge((size_t)((double)s.size() * (double)(from.size() + 16) / 1024.0));
         while ((pos = s.find(from, start)) != std::string::npos) {
             r += s.substr(start, pos - start) + to;
+            heapExtra(r.size());
+            charge(to.size() / 64);
             start = pos + from.size();
         }
         r += s.substr(start);
@@ -727,7 +763,12 @@ void VM::openCore() {
     defineNative("str.repeat", [this](VM&, Value* a, int argc) {
         const std::string& s = argStr(*this, a, argc, 0, "str.repeat");
         int64_t n = argInt(*this, a, argc, 1, "str.repeat");
+        if (n <= 0 || s.empty()) return strv("");
         std::string r;
+        if ((uint64_t)n > r.max_size() / s.size()) rtError("string too long", "str.repeat: the result does not fit in memory");
+        heapExtra(s.size() * (size_t)n);
+        charge(s.size() * (size_t)n / 64);
+        r.reserve(s.size() * (size_t)n);
         for (int64_t i = 0; i < n; i++) r += s;
         return strv(r);
     }, "(str, int) -> str");
@@ -735,6 +776,7 @@ void VM::openCore() {
     // json
     defineNative("json.parse", [this](VM&, Value* a, int argc) {
         const std::string& s = argStr(*this, a, argc, 0, "json.parse");
+        charge(s.size() / 16);
         JsonParser p {*this, s};
         Value v = p.value(0);
         p.ws();
