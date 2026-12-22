@@ -4,6 +4,8 @@
 
 #include "taipan.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <new>
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -77,7 +80,7 @@ struct Obj {
     bool minorMark = false;  // reached in the current minor collection
     uint8_t age = 0;         // minor collections survived while young
     bool remembered = false; // old object holding young references (remembered set)
-    uint32_t gcSize = 0;     // bytes accounted at allocation
+    size_t gcSize = 0;       // bytes accounted (VM::link, VM::resized)
     Obj* next = nullptr;
     explicit Obj(OT t) : type(t) {}
     virtual ~Obj() = default;
@@ -244,6 +247,11 @@ struct ValueStack {
     size_t size() const { return top; }
     bool empty() const { return top == 0; }
     void clear() { top = 0; }
+    void release() { // only while nothing points into the buffer
+        std::free(data);
+        data = nullptr;
+        cap = top = 0;
+    }
     Value& operator[](size_t i) { return data[i]; }
     const Value& operator[](size_t i) const { return data[i]; }
     Value& back() { return data[top - 1]; }
@@ -379,6 +387,7 @@ struct Proto {
     bool isCoroutine = false;
     bool isMethod = false;
     int numUpvals = 0;
+    int extraSteps = -1;       // what a call costs beyond one step (long functions); set by the first call
     int maxStack = 0;          // stack slots one frame needs (callee, params, locals, temporaries)
     struct InlineCache {       // per call site: last receiver class / namespace and what it resolved to
         uint64_t key = 0;
@@ -423,6 +432,7 @@ struct ScriptError {
     Span span;
     std::vector<std::pair<Proto*, int>> frames; // (proto, ip), innermost first; formatted only if reported
     bool located = false;
+    bool fatal = false;    // scripts cannot catch it (a limit was hit)
 };
 
 struct HostError { // thrown by TaipanArgs::error / taipan_detail::fail
@@ -519,8 +529,59 @@ struct VM {
         return o;
     }
     void safepoint() {
-        if ((gcRequested || gcStress) && gcPause == 0) collectStep();
+        if (fuel < 0) checkBudget();
+        if ((gcRequested || gcStress) && gcPause == 0) {
+            collectStep();
+            if (heapBytes() > heapLimit) enforceHeap();
+        }
     }
+    size_t heapBytes() const { return youngBytes + oldBytes; }
+    void accounted();                   // youngBytes / oldBytes grew: ask for a collection when due
+    void resized(Obj* o, size_t bytes); // `o` now takes `bytes`; containers call it when they reallocate
+
+    // ----- limits (limits.cpp) -----
+    static constexpr int64_t kUnlimited = INT64_MAX / 2;
+    static constexpr int64_t kSlice = 512; // steps between looks at the clock
+    TaipanLimits limits;
+    TaipanStop stop = TaipanStop::None;
+    int64_t fuel = kUnlimited;     // steps left in this slice; < 0 makes the next safepoint call checkBudget
+    int64_t fuelLeft = 0;          // the rest of the budget
+    size_t heapLimit = SIZE_MAX;
+    int running = 0;               // > 0 while the host is running script code: limits only apply then
+    bool raising = false;          // building the limit error, which allocates
+    double usedMillis = 0;         // by finished runs since the last reset
+    std::chrono::steady_clock::time_point runStart;
+    void setLimits(const TaipanLimits& l);
+    void resetBudget();
+    void enterRun();
+    void leaveRun();
+    bool enforcing() const { return running > 0 && !raising && gcPause == 0; }
+    void checkBudget();            // refills the slice or stops the script
+    void enforceHeap();            // at a safepoint, heap over the limit: collect, then stop if still over
+    [[noreturn]] void raiseStop(TaipanStop why);
+    // Work a library function does beyond its one call.
+    void charge(size_t steps) {
+        fuel -= (int64_t)std::min(steps, (size_t)1 << 40);
+        if (fuel < 0) checkBudget();
+    }
+    // Called before `extra` bytes are allocated: a library function cannot collect
+    // garbage, so it may go up to twice the limit and no further.
+    void heapExtra(size_t extra) {
+        if (heapLimit != SIZE_MAX && (extra > heapLimit || heapBytes() + extra > 2 * heapLimit) && enforcing()) {
+            raiseStop(TaipanStop::Memory);
+        }
+    }
+    void append(ObjList* l, const Value& v) { // no barrier
+        size_t cap = l->items.capacity();
+        if (l->items.size() == cap) heapExtra(std::max<size_t>(cap, 8) * sizeof(Value));
+        l->items.push_back(v);
+        if (l->items.capacity() != cap) listResized(l);
+    }
+    void listResized(ObjList* l) {
+        charge(l->items.size() / 16);
+        resized(l, sizeof(ObjList) + l->items.capacity() * sizeof(Value));
+    }
+    void dictPut(ObjDict* d, const Value& k, const Value& v); // no barrier
     void collectStep();
     void fullCollect();
     void minorCollect();
@@ -589,12 +650,18 @@ struct VM {
     std::string dumpBindings();
     std::unordered_map<ObjString*, int> checkCache;
     double time = 0;
+    std::mt19937_64 rng;        // math.random: per VM, so one state cannot seed another's
     int nativeCallDepth = 0;
+    uintptr_t stackBase = 0;    // C++ stack address where the host entered the VM
+    // Of the usual 1 MB on Windows; the rest is for the host below and natives above.
+    static constexpr size_t kMaxNativeStack = 384u << 10;
+    void checkNativeStack();
     int hostDepth = 0;          // > 0 while a host (C++) native function runs
 
     // settings
     std::string scriptRoot;
     bool cacheEnabled = true;
+    bool diskAccess = true;     // false: sources come from fileReader only
     std::string cacheDir;
     bool warnings = true;
     bool dumpBytecode = false;
@@ -686,6 +753,29 @@ TaipanArgs makeArgs(VM& vm, const Value* argv, int argc);
 Value handleGet(VM& vm, ObjHandle* h, ObjString* name);
 void handleSet(VM& vm, ObjHandle* h, ObjString* name, const Value& v);
 std::unique_ptr<Loader> makeLoader(VM& vm);
+
+// Runs host code, turning host exceptions into catchable script errors.
+template <class F> auto guardHost(VM& vm, F&& f) -> decltype(f()) {
+    struct Depth {
+        VM& vm;
+        size_t mark;
+        explicit Depth(VM& v) : vm(v), mark(v.tempRoots.size()) { vm.hostDepth++; }
+        ~Depth() {
+            vm.hostDepth--;
+            vm.tempRoots.resize(mark);
+        }
+    };
+    std::string message;
+    try {
+        Depth depth(vm);
+        return f();
+    } catch (HostError& e) {
+        message = e.message;
+    } catch (std::exception& e) {
+        message = e.what();
+    }
+    vm.rtError("native error", message);
+}
 std::string formatFloat(double d);
 
 } // namespace tp

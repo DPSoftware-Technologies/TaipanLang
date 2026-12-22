@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Untrusted scripts
+- `taipan_set_limits`: step, time and memory limits. A script that goes over is
+  stopped with an error it cannot catch, and the state stays usable:
+  `taipan_reset_budget`, `taipan_stop_reason`, `taipan_steps_used`,
+  `taipan_heap_bytes`. Loops and calls cost about 10-20% more time in
+  micro-benchmarks for the counting, with or without limits.
+- `taipan_set_disk_access(state, false)`: sources come from the file reader only.
+- Recursion through native code (`forEach` callbacks, operators, coroutines
+  starting coroutines) is limited by the C++ stack really used. It used to
+  overflow a 1 MB stack before the 200-level check was reached.
+- Source nested deeper than 100 levels, or one expression with more than 150
+  chained operators or calls, is a syntax error instead of a stack overflow.
+- The garbage collector counts the storage of lists, dicts and coroutine stacks.
+- `math.random` has its own generator per state.
+- `json.parse` with a bad `\u` escape is a script error, no longer a C++ exception.
+
 ### Embedding
 - Typed bindings over plain numbers (`taipan_bind_function` or `.staticMethod`
   with a function pointer or captureless lambda, e.g. `Mathf.Sqrt`) skip

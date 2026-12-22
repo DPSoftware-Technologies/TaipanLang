@@ -6,6 +6,8 @@
 // tracked with a mode stack consulted by every token access.
 #include "parser.h"
 
+#include <algorithm>
+
 namespace tp {
 
 namespace {
@@ -247,6 +249,31 @@ private:
     int speculating_ = 0;
     int errors_ = 0;
 
+    // The parser, the compiler and the AST's destructors all recurse, so source
+    // that nests without end would overflow the C++ stack. nest_ counts what the
+    // parser recurses into; height_ is the depth of the expression just parsed,
+    // which `a + a + a ...` and `f()()()...` grow without any recursion here.
+    static constexpr int kMaxNest = 100;
+    static constexpr int kMaxHeight = 150;
+    int nest_ = 0;
+    int height_ = 0;
+    int peak_ = 0;  // tallest expression since the enclosing primary() began
+
+    struct Nest {
+        Parser& p;
+        explicit Nest(Parser& parser) : p(parser) {
+            if (p.nest_ >= kMaxNest) p.error(p.cur(), "code is nested too deeply");
+            p.nest_++;
+        }
+        ~Nest() { p.nest_--; }
+    };
+
+    void setHeight(int h) {
+        height_ = h;
+        peak_ = std::max(peak_, h);
+        if (h > kMaxHeight) error(cur(), "expression is too long; split it with variables");
+    }
+
     // ----- token access -----
     bool ignoringNewlines() const { return nl_.back(); }
 
@@ -380,6 +407,7 @@ private:
     }
 
     TypeExprP type() {
+        Nest nest(*this);
         auto t = std::make_unique<TypeExpr>();
         const Token& tk = cur();
         t->span.start = tk.start;
@@ -465,6 +493,7 @@ private:
 
     // ----- statements -----
     std::unique_ptr<Block> block() {
+        Nest nest(*this);
         skipNewlines();
         auto b = std::make_unique<Block>();
         Token open = expect(Tok::LBrace, "'{'");
@@ -624,6 +653,7 @@ private:
     }
 
     StmtP ifStmt() {
+        Nest nest(*this); // `else if` recurses
         auto s = std::make_unique<Stmt>(SK::If);
         s->span.start = advance().start;
         s->e = expression();
@@ -997,7 +1027,9 @@ private:
     }
 
     ExprP binary(int minPrec) {
+        Nest nest(*this);
         ExprP left = unary();
+        int h = height_;
         while (true) {
             Tok op = cur().t;
             int prec = precedence(op);
@@ -1013,15 +1045,20 @@ private:
             e->a = std::move(left);
             e->b = std::move(right);
             left = std::move(e);
+            h = std::max(h, height_) + 1;
+            setHeight(h);
         }
+        height_ = h;
         return left;
     }
 
     ExprP unary() {
         Tok t = cur().t;
         if (t == Tok::Minus || t == Tok::Bang || t == Tok::Tilde) {
+            Nest nest(*this);
             Token op = advance();
             ExprP operand = unary();
+            setHeight(height_ + 1);
             // Fold negative numeric literals.
             if (t == Tok::Minus && operand->k == EK::Int) {
                 operand->ival = (int64_t)(0ULL - (uint64_t)operand->ival);
@@ -1043,6 +1080,7 @@ private:
     }
 
     ExprP postfix(ExprP e) {
+        int h = height_;
         while (true) {
             if (check(Tok::LParen)) {
                 nl_.push_back(true);
@@ -1050,6 +1088,7 @@ private:
                 auto call = std::make_unique<Expr>(EK::Call);
                 while (!check(Tok::RParen)) {
                     call->args.push_back(expression());
+                    h = std::max(h, height_);
                     if (!match(Tok::Comma)) break;
                 }
                 Token close = expect(Tok::RParen, "')' to close the argument list");
@@ -1062,6 +1101,7 @@ private:
                 advance();
                 auto ix = std::make_unique<Expr>(EK::Index);
                 ix->b = expression();
+                h = std::max(h, height_);
                 Token close = expect(Tok::RBracket, "']'");
                 nl_.pop_back();
                 ix->span = {e->span.start, close.end};
@@ -1081,7 +1121,9 @@ private:
             } else {
                 break;
             }
+            setHeight(++h);
         }
+        height_ = h;
         return e;
     }
 
@@ -1199,6 +1241,7 @@ private:
                 }
                 if (blank) errorSpan({off, en + 1}, "empty expression in f-string");
                 Parser sub(text_, b, en, fileId_, diags_);
+                sub.nest_ = nest_;
                 Token lexErr;
                 if (sub.hasLexError(lexErr)) errorSpan({lexErr.start, lexErr.end}, lexErr.text);
                 ExprP part;
@@ -1208,6 +1251,7 @@ private:
                     errors_++;
                     throw;
                 }
+                peak_ = std::max(peak_, sub.peak_);
                 e->args.push_back(std::move(part));
                 i = j + 1;
                 continue;
@@ -1220,6 +1264,19 @@ private:
     }
 
     ExprP primary() {
+        struct Height { // one more than the tallest expression inside
+            Parser& p;
+            int outer;
+            explicit Height(Parser& parser) : p(parser), outer(parser.peak_) { p.peak_ = 0; }
+            ~Height() {
+                p.height_ = p.peak_ + 1;
+                p.peak_ = std::max(outer, p.height_);
+            }
+        } height(*this);
+        return primaryInner();
+    }
+
+    ExprP primaryInner() {
         Token t = cur();
         switch (t.t) {
         case Tok::Int: {
@@ -1274,6 +1331,7 @@ private:
             return e;
         }
         case Tok::KwStart: {
+            Nest nest(*this);
             advance();
             ExprP call = postfix(primary());
             if (call->k != EK::Call) errorSpan(call->span, "'start' must be followed by a call, e.g. 'start patrol(goblin)'");

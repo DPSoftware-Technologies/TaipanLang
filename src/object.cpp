@@ -136,7 +136,8 @@ ObjString* VM::str(std::string_view s) {
         if (phase == GcPhase::Sweep && o->mark != curMark) o->mark = curMark;
         return o;
     }
-    ObjString* o = alloc<ObjString>(s.size());
+    if (s.size() >= 64) charge(s.size() / 64);
+    ObjString* o = alloc<ObjString>(s.size() + 64); // + its entry in `strings`
     o->s.assign(s.data(), s.size());
     o->hash = fnv1a(s.data(), s.size());
     strings.emplace(std::string_view(o->s), o);
@@ -152,7 +153,7 @@ ObjList* VM::newList(OT t) {
 ObjDict* VM::newDict() { return alloc<ObjDict>(); }
 
 ObjThread* VM::newThread() {
-    ObjThread* t = alloc<ObjThread>(256);
+    ObjThread* t = alloc<ObjThread>(256 + 64 * sizeof(Value));
     t->stack.reserve(64);
     return t;
 }
@@ -203,22 +204,28 @@ std::string VM::toStr(const Value& v, int depth) {
     };
     Obj* o = v.o;
     switch (o->type) {
-    case OT::String: return static_cast<ObjString*>(o)->s;
+    case OT::String:
+        charge(static_cast<ObjString*>(o)->s.size() / 64);
+        return static_cast<ObjString*>(o)->s;
     case OT::List: case OT::Tuple: {
         auto* l = static_cast<ObjList*>(o);
+        charge(l->items.size());
         std::string s = o->type == OT::List ? "[" : "(";
         for (size_t i = 0; i < l->items.size(); i++) {
             if (i) s += ", ";
             s += inner(l->items[i]);
+            heapExtra(s.size());
         }
         return s + (o->type == OT::List ? "]" : ")");
     }
     case OT::Dict: {
         auto* d = static_cast<ObjDict*>(o);
+        charge(d->entries.size());
         std::string s = "{";
         for (size_t i = 0; i < d->entries.size(); i++) {
             if (i) s += ", ";
             s += inner(d->entries[i].first) + ": " + inner(d->entries[i].second);
+            heapExtra(s.size());
         }
         return s + "}";
     }
@@ -227,10 +234,12 @@ std::string VM::toStr(const Value& v, int depth) {
     case OT::Class: return "<class " + static_cast<ObjClass*>(o)->name->s + ">";
     case OT::Instance: {
         auto* inst = static_cast<ObjInstance*>(o);
+        charge(inst->fields.size());
         std::string s = inst->cls->name->s + "(";
         for (size_t i = 0; i < inst->cls->fields.size() && i < inst->fields.size(); i++) {
             if (i) s += ", ";
             s += inst->cls->fields[i].name->s + "=" + inner(inst->fields[i]);
+            heapExtra(s.size());
         }
         return s + ")";
     }

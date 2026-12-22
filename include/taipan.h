@@ -646,6 +646,42 @@ bool taipan_load_bindings(TaipanState* state, const char* path);
 bool taipan_dump_bindings(TaipanState* state, const char* path);
 
 // ---------------------------------------------------------------------------
+// Limits - for running scripts you do not trust. 0 = no limit (the default).
+//
+//     TaipanLimits limits;
+//     limits.maxSteps = 200000;
+//     limits.maxHeapBytes = 16 << 20;
+//     taipan_set_limits(state, limits);
+//     ...every frame:
+//     taipan_reset_budget(state);
+//     taipan_call_function(state, "onUpdate");
+//     if (taipan_stop_reason(state) != TaipanStop::None) { ...drop the script }
+//
+// A script that goes over is stopped with an error it cannot catch. The state
+// then runs no more script code until taipan_reset_budget; it stays usable.
+//
+// A step is roughly one loop iteration or call; library functions that work on
+// long strings and lists cost more, in proportion. Steps are the same on every
+// machine. maxMillis is time spent running scripts, checked between steps, so
+// it depends on the machine: use it as a backstop behind maxSteps.
+//
+// maxHeapBytes covers what scripts allocate. It is enforced after a full
+// collection; within a single library call the heap may briefly reach twice
+// the limit. Compiled code is not included, so limit the source size too.
+// ---------------------------------------------------------------------------
+struct TaipanLimits {
+    int64_t maxSteps = 0;
+    double maxMillis = 0;
+    std::size_t maxHeapBytes = 0;
+};
+enum class TaipanStop { None, Steps, Time, Memory };
+void taipan_set_limits(TaipanState* state, const TaipanLimits& limits); // also resets the budget
+void taipan_reset_budget(TaipanState* state);
+TaipanStop taipan_stop_reason(TaipanState* state); // why scripts were stopped since the last reset
+int64_t taipan_steps_used(TaipanState* state);     // since the last reset; needs maxSteps or maxMillis
+std::size_t taipan_heap_bytes(TaipanState* state);
+
+// ---------------------------------------------------------------------------
 // Globals
 // ---------------------------------------------------------------------------
 TaipanValue taipan_get_global(TaipanState* state, const char* name);
@@ -676,6 +712,9 @@ void taipan_set_script_root(TaipanState* state, const char* directory); // where
 // before falling back to the disk. Paths arrive absolute; return false for "not mine".
 void taipan_set_file_reader(TaipanState* state, std::function<bool(const std::string& path, std::string& out)> reader);
 void taipan_set_bytecode_cache(TaipanState* state, bool enabled, const char* directory = nullptr);
+// With disk access off, sources come from the file reader only: a path it declines does
+// not exist. Also turns the bytecode cache off. For untrusted scripts.
+void taipan_set_disk_access(TaipanState* state, bool enabled);
 void taipan_set_warnings(TaipanState* state, bool enabled);
 void taipan_set_dump_bytecode(TaipanState* state, bool enabled);
 

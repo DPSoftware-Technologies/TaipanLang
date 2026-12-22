@@ -62,14 +62,14 @@ bool Loader::readSource(const std::string& path, std::string& out) {
     }
     // the host's reader first (taipan_set_file_reader), then the disk
     if (vm.fileReader && vm.fileReader(path, out)) return true;
-    return readFile(path, out);
+    return vm.diskAccess && readFile(path, out);
 }
 
 // Import resolution asks this instead of fs::exists, so a module that only exists
 // behind the host's file reader still resolves.
 bool Loader::sourceExists(const fs::path& path) {
     std::error_code ec;
-    if (fs::exists(path, ec)) return true;
+    if (vm.diskAccess && fs::exists(path, ec)) return true;
     if (!vm.fileReader) return false;
     std::string probe;
     return vm.fileReader(fs::absolute(path, ec).lexically_normal().string(), probe);
@@ -142,8 +142,9 @@ bool Loader::resolvePath(const std::string& dotted, std::string& path, std::stri
     std::string want = dotted + ".tp";
     fs::path direct = fs::path(root) / want;
     if (sourceExists(direct)) found.push_back(direct);
-    for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
-         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+    auto it = vm.diskAccess ? fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec)
+                            : fs::recursive_directory_iterator();
+    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (it.depth() > 8) {
             it.disable_recursion_pending();
             continue;

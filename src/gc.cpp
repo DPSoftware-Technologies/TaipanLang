@@ -129,7 +129,7 @@ template <class F> static void eachChild(Obj* o, F&& f) {
 }
 
 void VM::link(Obj* o, size_t bytes) {
-    o->gcSize = (uint32_t)bytes;
+    o->gcSize = bytes;
     o->next = youngList;
     youngList = o;
     youngBytes += bytes;
@@ -141,10 +141,18 @@ void VM::link(Obj* o, size_t bytes) {
     if (phase == GcPhase::Sweep) {
         o->mark = curMark; // survives the sweep in progress
     }
+    accounted();
+}
+
+void VM::accounted() {
     if (phase != GcPhase::Idle) {
         if (debt >= stepBytes) gcRequested = true;
     } else if (youngBytes >= minorLimit || oldBytes >= majorLimit) {
         gcRequested = true;
+    }
+    if (heapBytes() > heapLimit) {
+        gcRequested = true; // the next safepoint collects and decides (enforceHeap)
+        heapExtra(0);
     }
 }
 

@@ -397,30 +397,6 @@ Value VM::handleFor(const std::string& className, void* ptr) {
     return Value::object(h);
 }
 
-// Runs host code, turning host exceptions into catchable script errors.
-template <class F> static auto guardHost(VM& vm, F&& f) -> decltype(f()) {
-    size_t mark = vm.tempRoots.size();
-    vm.hostDepth++;
-    try {
-        auto r = f();
-        vm.hostDepth--;
-        vm.tempRoots.resize(mark);
-        return r;
-    } catch (HostError& e) {
-        vm.hostDepth--;
-        vm.tempRoots.resize(mark);
-        vm.rtError("native error", e.message);
-    } catch (ScriptError&) {
-        vm.hostDepth--;
-        vm.tempRoots.resize(mark);
-        throw;
-    } catch (std::exception& e) {
-        vm.hostDepth--;
-        vm.tempRoots.resize(mark);
-        vm.rtError("native error", e.what());
-    }
-}
-
 // The unboxed path of a typed host function. It lives here, out of line, so
 // it does not bloat the interpreter loop's native-call sites.
 bool VM::callNumNative(ObjNative* n, const Value* argv, int argc, Value& out) {
@@ -669,6 +645,11 @@ bool taipan_check_file(TaipanState* state, const char* path) {
 static bool runProtected(VM& vm, const std::function<void()>& f) {
     ObjThread* saved = vm.current;
     if (vm.hostDepth == 0) vm.current = vm.mainThread;
+    struct Run {
+        VM& vm;
+        explicit Run(VM& v) : vm(v) { vm.enterRun(); }
+        ~Run() { vm.leaveRun(); }
+    } run(vm);
     try {
         f();
     } catch (ScriptError& e) {
@@ -676,6 +657,9 @@ static bool runProtected(VM& vm, const std::function<void()>& f) {
         if (vm.hostDepth > 0) throw;
         vm.reportUncaught(e);
         return false;
+    } catch (...) {
+        vm.current = saved;
+        throw;
     }
     vm.current = saved;
     return true;
@@ -1019,7 +1003,7 @@ TaipanValue taipan_new_list(TaipanState* state, const std::vector<TaipanValue>& 
     VM& vm = state->vm;
     vm.gcPause++;
     ObjList* l = vm.newList();
-    for (auto& i : items) l->items.push_back(hostToValue(vm, i));
+    for (auto& i : items) vm.append(l, hostToValue(vm, i));
     if (vm.hostDepth > 0) vm.tempRoots.push_back(Value::object(l));
     vm.gcPause--;
     return valueToHost(vm, Value::object(l));
@@ -1037,7 +1021,7 @@ void taipan_list_add(TaipanState* state, const TaipanValue& list, const TaipanVa
     VM& vm = state->vm;
     auto* l = static_cast<ObjList*>(TaipanInternal::ref(list));
     Value v = hostToValue(vm, item);
-    l->items.push_back(v);
+    vm.append(l, v);
     vm.barrier(l, v);
 }
 
@@ -1047,7 +1031,7 @@ void taipan_dict_set(TaipanState* state, const TaipanValue& dict, const std::str
     auto* d = static_cast<ObjDict*>(TaipanInternal::ref(dict));
     Value k = vm.strv(key);
     Value v = hostToValue(vm, value);
-    d->put(k, v);
+    vm.dictPut(d, k, v);
     vm.barrier(d, k);
     vm.barrier(d, v);
 }
@@ -1090,8 +1074,28 @@ void taipan_set_file_reader(TaipanState* state, std::function<bool(const std::st
     state->vm.fileReader = std::move(reader);
 }
 
+void taipan_set_disk_access(TaipanState* state, bool enabled) {
+    state->vm.diskAccess = enabled;
+    if (!enabled) state->vm.cacheEnabled = false;
+}
+
+void taipan_set_limits(TaipanState* state, const TaipanLimits& limits) { state->vm.setLimits(limits); }
+
+void taipan_reset_budget(TaipanState* state) { state->vm.resetBudget(); }
+
+TaipanStop taipan_stop_reason(TaipanState* state) { return state->vm.stop; }
+
+int64_t taipan_steps_used(TaipanState* state) {
+    const VM& vm = state->vm;
+    if (vm.limits.maxSteps <= 0 && vm.limits.maxMillis <= 0) return 0;
+    int64_t budget = vm.limits.maxSteps > 0 ? std::min(vm.limits.maxSteps, VM::kUnlimited) : VM::kUnlimited;
+    return std::min(budget, budget - vm.fuelLeft - vm.fuel);
+}
+
+std::size_t taipan_heap_bytes(TaipanState* state) { return state->vm.heapBytes(); }
+
 void taipan_set_bytecode_cache(TaipanState* state, bool enabled, const char* directory) {
-    state->vm.cacheEnabled = enabled;
+    state->vm.cacheEnabled = enabled && state->vm.diskAccess;
     if (directory) state->vm.cacheDir = directory;
 }
 

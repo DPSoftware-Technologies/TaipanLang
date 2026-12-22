@@ -338,6 +338,10 @@ Things to know:
   classes when it compiles the script.
 - **Standalone vs embedded.** `taipan_open_standalone` adds the blocking
   built-ins. A game usually skips it and registers sandboxed versions instead.
+- **Untrusted scripts.** `taipan_set_limits` caps steps, time and memory;
+  `taipan_set_disk_access(state, false)` leaves only your file reader. A script
+  over a limit is stopped with an error it cannot catch. Give such scripts a
+  state of their own with a small API: natives you register are not limited.
 
 See [examples/embed_demo.cpp](examples/embed_demo.cpp) with
 [examples/enemy_ai.tp](examples/enemy_ai.tp) for a complete working host.
